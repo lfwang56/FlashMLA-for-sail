@@ -24,6 +24,7 @@ def get_sources():
         "csrc/api/api.cpp",
         "csrc/api/fused_norm_rope_attn_rope_cast_fwd.cpp",
         "csrc/ppu/prefill/sparse/fused_norm_rope_attn_rope_cast_fwd/projection.cu",
+        "csrc/ppu/prefill/sparse/fused_norm_rope_attn_rope_cast_fwd/core_attn/kernel_fp8.cu",
         "csrc/ppu/prefill/sparse/fused_norm_rope_attn_rope_cast_fwd/core_attn/instantiations/v41_h64_prefill_norm.cu",
         "csrc/ppu/prefill/sparse/fused_norm_rope_attn_rope_cast_fwd/core_attn/instantiations/v41_h64_prefill_nonorm.cu",
         "csrc/ppu/prefill/sparse/fused_norm_rope_attn_rope_cast_fwd/core_attn/instantiations/v41_h128_prefill_norm.cu",

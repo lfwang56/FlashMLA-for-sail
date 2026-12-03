@@ -13,6 +13,7 @@ struct Params {
     int s_q, s_kv, h_q, topk;
     float sm_scale, sm_scale_log2, rms_norm_eps;
     bool enable_q_norm;
+    float q_scale = 1.f, kv_scale = 1.f; // Native E4M3 scalar dequantization scales.
     const void* q;
     const void* kv;
     const int32_t* indices;
@@ -39,6 +40,8 @@ struct Params {
     int64_t stride_out_sf_group, stride_out_sf_word;
     hggcStream_t stream;
 };
+
+void run_fused_norm_rope_attn_rope_cast_decode_fp8(const Params& params);
 
 template<FwdMode Mode, int Heads, bool EnableNorm, bool ExtraFP4>
 void run_fused_norm_rope_attn_rope_cast_fwd_kernel(const Params& params);

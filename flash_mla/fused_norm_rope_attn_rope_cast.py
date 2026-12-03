@@ -3,6 +3,31 @@ from typing import Optional, Tuple
 import torch
 import flash_mla_cuda as _backend
 
+NATIVE_FP8_CHANNELWISE_OUTPUT = bool(
+    getattr(_backend, 'supports_native_fp8_channelwise_output', False)
+)
+
+
+NATIVE_FP8_ROTATED_QUERY = bool(getattr(_backend, "supports_native_fp8_rotated_query", False))
+NATIVE_FP8_PREPARED_ROWS = hasattr(_backend, "fused_norm_rope_attn_rope_cast_decode_fp8_rows")
+
+
+class NativeFP8SparseRows:
+    """A snapshot of one selection for sequential H64 attention layers.
+
+    Create a fresh instance when row IDs, lengths, or either pool's shape
+    changes. Individual layers may supply different Q and KV contents.
+    Within a CUDA graph the first decode refreshes the snapshot on replay.
+    If shared across streams, order the consumer after the first decode.
+    """
+    def __init__(self):
+        self.tensor: Optional[torch.Tensor] = None
+
+
+def native_fp8_capture_id(q: torch.Tensor) -> int:
+    """Return the active CUDA graph capture ID, or zero during eager execution."""
+    return _backend.native_fp8_capture_id(q)
+
 
 def prefill(
     enable_q_norm: bool,
@@ -103,12 +128,17 @@ def decode(
     extra_k_cache: Optional[torch.Tensor] = None,
     extra_indices_in_kvcache: Optional[torch.Tensor] = None,
     extra_topk_length: Optional[torch.Tensor] = None,
+    use_fp8_compute: bool = False,
+    q_scale: float = 1.0,
+    kv_scale: float = 1.0,
+    sparse_rows: Optional[NativeFP8SparseRows] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Fused Decoding kernel: Q Norm + Q RoPE + Core Attn (decode, with paged FP8 KV cache) + O RoPE + O cast to FP8, for DeepSeek-V4.1
     Only support PPU sm80 / sm89 architectures.
 
-    The batch size is always 1, and the batch dimension is not included in any tensor shape below.
+    The s_q token axis flattens requests and their verify positions; there is
+    no separate request-batch axis in the tensor shapes below.
 
     Args (Norm):
         enable_q_norm: bool, whether to apply Q RMSNorm
@@ -122,14 +152,28 @@ def decode(
 
     Args (Cast):
         n_wv_group: n_wv_group during o projection
-        num_per_channels: quantization granularity, must be 32
-        use_tma_aligned_col_major_sf: must be True
-        round_sf: must be True
-        use_packed_ue8m0: must be True
+        num_per_channels: 32 for UE8M0 output; native FP8 compute also accepts
+            4096 for one FP32 scale per token/WV group.
+        use_tma_aligned_col_major_sf: True for 32, False for 4096
+        round_sf: True for 32, False for 4096
+        use_packed_ue8m0: True for 32, False for 4096
 
     Args (Core Attn):
-        q: [s_q, h_q, d_qk], bfloat16
-            Already permuted by permute_q_b_proj
+        q: Projected bfloat16 [s_q, h_q, d_qk], permuted by permute_q_b_proj.
+            Native verify also accepts post-RoPE E4M3 [s_q, 32, 64, 16],
+            indexed by token, dimension // 16, head, dimension % 16. Its
+            producer must apply BF16 rounding before and after Q RoPE and
+            quantize with scalar scale 1. This form requires more than 16
+            tokens, disabled Q normalization, flat KV pools, at most 768
+            padded entries, and num_per_channels=4096.
+            On M890P, guarded probability quantization defaults to strict
+            mode for 1024 rotated query rows and 128+512 candidates. This
+            preserves the original exponent and probability rounding.
+            Set FLASHMLA_NATIVE_FP8_GUARDED_SOFTMAX to "strict" to select
+            this mode explicitly or "0" to disable guarded quantization.
+            Setting it to "1" adds exponent headroom on recomputed tiles,
+            which can change E4M3 rounding for low probabilities. All modes
+            retain the supplied scalar Q and KV scales.
         k_cache: [num_blocks, page_block_size, h_kv, bytes_per_token], fp8_e4m3 (or int8/uint8). h_kv must be 1. Paged quantized KV cache. The format is
             detected from bytes_per_token: 528 (V4.1 fp8) or 288 (V4.1 with fp4 e2m1 + per-16 e4m3 scales; only valid for `extra_k_cache`).
             Each token stores its raw data followed by its scales. See tests/quant.py for the layouts
@@ -141,20 +185,47 @@ def decode(
         extra_k_cache: optional, [extra_num_blocks, extra_page_block_size, h_kv, bytes_per_token]. Secondary paged KV cache; it uses the fp8_e4m3 format of `k_cache`, or the fp4 e2m1 / per-16 e4m3 format (288 bytes per token), which is only allowed here
         extra_indices_in_kvcache: optional, [s_q, extra_topk], int32. Indices into the extra KV cache
         extra_topk_length: optional, [s_q], int32. Actual valid extra topk count of the request
+        use_fp8_compute: opt in to native E4M3 QK/PV on PPU0015. This path
+            accepts raw E4M3 caches with 512 elements per row in both pools;
+            each pool is padded to 64 entries, up to 2176 combined entries.
+            Q is converted on chip after RoPE. Output retains the Mega WV-group
+            permutation. The default uses per-32 UE8M0 output scales; native
+            compute also accepts num_per_channels=4096 with all three output
+            format flags False, returning row-major FP32 [s_q,n_wv_group,1]
+            scales for direct channelwise WO-A consumption.
+        q_scale, kv_scale: scalar dequantization scales for native FP8 compute,
+            default 1.0. Both KV pools share kv_scale. Q is divided by q_scale
+            before E4M3 conversion; RMSNorm remains a per-head score multiplier.
+            Tensor/block scales are unsupported. BF16 compute uses the packed
+            cache scales and requires these arguments to retain their defaults.
 
     Returns:
         - out_fp8: [s_q, n_wv_group, wv_group_size * d_v], fp8_e4m3, quantized attention result (wv_group_size = h_q / n_wv_group)
-        - out_sf: [s_q, n_wv_group, wv_group_size * d_v / (32*4)], int32, scaling factor. Always stored in the per-32 scaled format (num_per_channels is always 32)
+        - out_sf: int32 [s_q,n_wv_group,32] packed UE8M0 for num_per_channels=32;
+            FP32 [s_q,n_wv_group,1] for native num_per_channels=4096.
         - lse: [s_q, h_q], float
     """
-    out_fp8, out_sf, lse = _backend.fused_norm_rope_attn_rope_cast_decode(
+    if not use_fp8_compute and (q_scale != 1.0 or kv_scale != 1.0):
+        raise ValueError("q_scale/kv_scale apply only to native FP8 compute")
+    scale_args = (q_scale, kv_scale) if use_fp8_compute else ()
+    backend_decode = (_backend.fused_norm_rope_attn_rope_cast_decode_fp8
+                      if use_fp8_compute else _backend.fused_norm_rope_attn_rope_cast_decode)
+    if sparse_rows is not None:
+        if not use_fp8_compute or num_per_channels != 4096:
+            raise ValueError("Sparse row snapshots require native FP8 channelwise decode")
+        backend_decode = _backend.fused_norm_rope_attn_rope_cast_decode_fp8_rows
+        scale_args += (sparse_rows.tensor,)
+    result = backend_decode(
         q, k_cache, indices_in_kvcache, sm_scale, d_v,
         attn_sink, topk_length,
         extra_k_cache, extra_indices_in_kvcache, extra_topk_length,
         enable_q_norm, rms_norm_eps, token_positions, is_rope_neox_style, rope_dim, cos_sin_cache,
-        n_wv_group, num_per_channels, use_tma_aligned_col_major_sf, round_sf, use_packed_ue8m0
+        n_wv_group, num_per_channels, use_tma_aligned_col_major_sf, round_sf, use_packed_ue8m0,
+        *scale_args
     )
-    return out_fp8, out_sf, lse
+    if sparse_rows is not None:
+        sparse_rows.tensor = result[3]
+    return result[0], result[1], result[2]
 
 
 def permute_q_b_proj(
