@@ -166,14 +166,14 @@ def decode(
             quantize with scalar scale 1. This form requires more than 16
             tokens, disabled Q normalization, flat KV pools, at most 768
             padded entries, and num_per_channels=4096.
-            On M890P, guarded probability quantization defaults to strict
-            mode for 1024 rotated query rows and 128+512 candidates. This
-            preserves the original exponent and probability rounding.
-            Set FLASHMLA_NATIVE_FP8_GUARDED_SOFTMAX to "strict" to select
-            this mode explicitly or "0" to disable guarded quantization.
-            Setting it to "1" adds exponent headroom on recomputed tiles,
-            which can change E4M3 rounding for low probabilities. All modes
-            retain the supplied scalar Q and KV scales.
+            On M890P, eligible SWA128 plus top-512 verify shapes use
+            guarded probabilities with exponent headroom by default.
+            Eligible mixed and standalone SWA128 shapes use FP16 PV
+            accumulation. Set FLASHMLA_NATIVE_FP8_GUARDED_SOFTMAX to "strict"
+            for the original probability rounding and FP32 PV or "0" to
+            disable guarded quantization. FLASHMLA_NATIVE_FP8_HALF_PV
+            defaults to "all" and accepts "1" for mixed layers only or "0"
+            for FP32 PV. All modes use the supplied scalar Q and KV scales.
         k_cache: [num_blocks, page_block_size, h_kv, bytes_per_token], fp8_e4m3 (or int8/uint8). h_kv must be 1. Paged quantized KV cache. The format is
             detected from bytes_per_token: 528 (V4.1 fp8) or 288 (V4.1 with fp4 e2m1 + per-16 e4m3 scales; only valid for `extra_k_cache`).
             Each token stores its raw data followed by its scales. See tests/quant.py for the layouts
