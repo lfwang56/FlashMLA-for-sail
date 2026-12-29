@@ -228,6 +228,8 @@ setup(
     version=package_version,
     setup_requires=["setuptools-scm"],
     packages=find_packages(include=['flash_mla']),
+    package_data={'flash_mla': ['moba_native.cu', 'moba_fp8.cuh', 'moba_verify.cuh', 'moba_wipc.cu', 'moba_fp8_common.cuh',
+                                 'moba_nvfp4.cuh', 'moba_binding.cpp']},
     ext_modules=ext_modules,
     cmdclass={"build_ext": BuildExtension},
 )
